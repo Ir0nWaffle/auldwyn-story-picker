@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import requests
 from PySide6.QtCore import Qt, QSize, QThread, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -28,6 +30,25 @@ GOLD = "#c8a35a"
 CREAM = "#ece3d2"
 MUTED = "#8b7f6c"
 ACCENT = "#2f2820"
+
+# Where each story's checked/unchecked state lives on its QListWidgetItem
+# -- see _populate_list()'s comment for why this deliberately isn't
+# Qt.CheckStateRole.
+SELECTED_ROLE = Qt.UserRole + 1
+
+# sys._MEIPASS is where PyInstaller's onefile build extracts bundled data
+# files at runtime -- __file__ alone isn't reliable once frozen, since it
+# resolves inside that same extraction dir rather than next to the real
+# .exe. See auldwyn.spec's `datas` entry, which is what puts this file
+# there in the first place.
+_HERE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
+BANNER_PATH = _HERE / "assets" / "auldwyn-banner.png"
+# Square "A" mark -- used as the window/taskbar icon. The wide banner
+# above is a lockup for the header, not square, so it isn't suited for
+# this; the .exe's own icon (Explorer/desktop shortcut) is a separate
+# square crop of the banner, embedded straight into the executable via
+# auldwyn.spec's `icon=`, not loaded at runtime at all.
+ICON_PATH = _HERE / "assets" / "auldwyn-a-mark.png"
 
 
 class CatalogWorker(QThread):
@@ -108,13 +129,19 @@ class AuldwynSync(QWidget):
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(16)
 
-        # --- header (text-only wordmark -- no bundled font/logo assets;
-        # this app is a thin network client now, see module docstrings) ---
+        # --- header (banner image wordmark; falls back to plain text if
+        # the asset didn't make it into this build for some reason, rather
+        # than showing a broken/blank image) ---
         header = QHBoxLayout()
-        wordmark = QLabel("AULDWYN")
-        wordmark.setStyleSheet(
-            f"color: {GOLD}; font-size: 28px; font-weight: 700; letter-spacing: 4px;"
-        )
+        wordmark = QLabel()
+        banner_pixmap = QPixmap(str(BANNER_PATH))
+        if not banner_pixmap.isNull():
+            wordmark.setPixmap(banner_pixmap.scaledToHeight(64, Qt.SmoothTransformation))
+        else:
+            wordmark.setText("AULDWYN")
+            wordmark.setStyleSheet(
+                f"color: {GOLD}; font-size: 28px; font-weight: 700; letter-spacing: 4px;"
+            )
         header.addWidget(wordmark)
         header.addStretch()
         refresh_catalog_btn = QPushButton("↻ Refresh")
@@ -223,17 +250,51 @@ class AuldwynSync(QWidget):
         for story in self.stories:
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, 96))
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked)
+            # Selection state lives in a plain custom data role, NOT
+            # Qt.CheckStateRole (via setCheckState/Qt.ItemIsUserCheckable).
+            # Using the real CheckStateRole -- even without the
+            # ItemIsUserCheckable flag -- still makes Qt paint its own
+            # checkmark decoration in the item's indicator column
+            # whenever that role holds Qt.Checked, and setItemWidget()
+            # below covers that same column with a real QWidget that
+            # swallows every click before Qt's native checkbox-toggle
+            # logic ever sees it: a checkmark that's just paint, doing
+            # nothing when clicked, sitting right next to the *actual*
+            # interactive control -- the real QCheckBox _story_row()
+            # builds into the row. A plain custom role sidesteps that
+            # rendering entirely; toggling the checkbox is what keeps it
+            # in sync, and selected_stories() reads it back below.
+            item.setData(SELECTED_ROLE, True)
             item.setData(Qt.UserRole, story)
             self.list_widget.addItem(item)
-            self.list_widget.setItemWidget(item, self._story_row(story))
+            self.list_widget.setItemWidget(item, self._story_row(story, item))
 
-    def _story_row(self, story: Story) -> QWidget:
+    def _story_row(self, story: Story, item: QListWidgetItem) -> QWidget:
         row = QWidget()
         row.setStyleSheet("background: transparent;")
         h = QHBoxLayout(row)
         h.setContentsMargins(6, 6, 10, 6)
+
+        checkbox = QCheckBox()
+        checkbox.setChecked(True)
+        checkbox.setCursor(Qt.PointingHandCursor)
+        checkbox.setStyleSheet(
+            f"""
+            QCheckBox::indicator {{
+                width: 18px; height: 18px;
+                border: 1px solid {GOLD}; border-radius: 3px;
+                background-color: {ACCENT};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {GOLD};
+                image: none;
+            }}
+            """
+        )
+        checkbox.toggled.connect(
+            lambda checked: item.setData(SELECTED_ROLE, checked)
+        )
+        h.addWidget(checkbox, alignment=Qt.AlignVCenter)
 
         cover = QLabel()
         try:
@@ -299,7 +360,7 @@ class AuldwynSync(QWidget):
         selected = []
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
-            if item.checkState() == Qt.Checked:
+            if item.data(SELECTED_ROLE):
                 selected.append(item.data(Qt.UserRole))
         return selected
 
@@ -335,10 +396,13 @@ class AuldwynSync(QWidget):
 
 
 def main():
-    import sys
-
     app = QApplication(sys.argv)
+    app_icon = QIcon(str(ICON_PATH))
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)  # taskbar/dock icon
     win = AuldwynSync()
+    if not app_icon.isNull():
+        win.setWindowIcon(app_icon)  # title bar icon -- some window managers check this directly
     win.show()
     sys.exit(app.exec())
 

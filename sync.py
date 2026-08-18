@@ -11,7 +11,8 @@ from pathlib import Path
 import requests
 
 from catalog import Story
-from device import DeviceKind, auldwyn_target_dir
+from device import AULDWYN_FOLDER, DeviceKind, auldwyn_target_dir
+from shelves import tag_collection
 
 Logger = Callable[[str], None]
 
@@ -58,6 +59,14 @@ def sync_stories(
         (target_dir / filename).write_bytes(resp.content)
         log(f"  ✓ {story.title} — by {story.author} [{kind}]")
         synced += 1
+
+    # Tag every file actually in the Auldwyn folder right now -- not just
+    # what this run copied -- so books synced before this feature existed
+    # get swept into the collection too. Both backends upsert, so this is
+    # safe to redo on every sync.
+    on_device = sorted(p.name for p in target_dir.iterdir() if p.is_file())
+    if on_device:
+        tag_collection(device_root, device_kind, AULDWYN_FOLDER, on_device, log)
 
     log(f"Done. {synced} stor{'y' if synced == 1 else 'ies'} synced to {target_dir}")
     return synced

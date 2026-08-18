@@ -9,11 +9,23 @@ KOReader required on the device.
 hosts EPUB/KEPUB/AZW3 server-side — this app just lists what's there and
 downloads whichever file the detected device needs. That's the whole
 reason it's this small: no `ebooklib`, no `Pillow`, no bundled
-`kepubify`, no bundled Calibre, no fonts/logo assets. Just `PySide6` +
-`requests`. In particular, AZW3 conversion (Kindle) happens entirely on
-the library side, once per story-edit, via a Calibre sidecar there — see
-that repo's README, "AZW3 / Kindle support" — never in this app and
-never per-sync.
+`kepubify`, no bundled Calibre. Just `PySide6` + `requests`, plus three
+bundled images under `assets/`:
+- `auldwyn-banner.png` — the header banner
+- `auldwyn-a-mark.png` — square "A" mark, the window/taskbar icon at
+  runtime (`gui.py`'s `ICON_PATH`)
+- `auldwyn-desktop.ico` — the `.exe`'s own file icon (`auldwyn.spec`'s
+  `icon=`) — not loaded at runtime, so it isn't one of the app's own
+  `datas` entries. Hand-assembled (not Pillow's single-source
+  `sizes=[...]` save) as a *mixed-source* multi-resolution icon: the
+  16/24/32px frames come from `auldwyn-a-mark.png` (the banner's dense
+  photographic detail turns to mush that small — a flat, high-contrast
+  mark reads far better), the 48/64/128/256px frames from a square crop
+  of the banner, where the fuller scene actually looks good
+
+In particular, AZW3 conversion (Kindle) happens entirely on the library
+side, once per story-edit, via a Calibre sidecar there — see that repo's
+README, "AZW3 / Kindle support" — never in this app and never per-sync.
 
 ## Layout
 
@@ -34,6 +46,13 @@ never per-sync.
   usable fallback on Kindle) and copies it into an `Auldwyn/` folder on
   the device (`documents/Auldwyn/` on Kindle, so the device's own
   indexer finds it)
+- `shelves.py` — after copying, tags every book currently in the
+  `Auldwyn/` folder (not just ones from that run) into a device-native
+  collection/shelf called "Auldwyn": writes directly into
+  `.kobo/KoboReader.sqlite`'s `Shelf`/`ShelfContent` tables for Kobo, or
+  `system/collections.json` for Kindle. Never fails the sync itself —
+  any error here is logged and swallowed, since the books are already on
+  the device by that point regardless.
 - `gui.py` — the PySide6 window tying it together: one **Detect eReader**
   button, one **Sync to eReader** button, device kind shown in the status
   banner
@@ -91,6 +110,24 @@ local test fixtures:
   Kindle-without-azw3 (correctly skips rather than falling back to a
   plain epub, which wouldn't show up in a Kindle's library anyway).
 
+**2026-08-18, Auldwyn collection/shelf tagging added** — `shelves.py`:
+- Kobo: against a fixture `KoboReader.sqlite` seeded with the real
+  `Shelf`/`ShelfContent` schema and an unrelated pre-existing shelf —
+  creates the "Auldwyn" shelf once, tags books into it via `ContentId`s
+  correctly anchored to Nickel's fixed `/mnt/onboard` prefix (not
+  wherever the host happened to mount the drive), leaves the
+  pre-existing shelf/content untouched, and is idempotent on a second
+  run (no duplicate-key errors, no duplicate rows).
+- Kindle: against a fixture `collections.json` with an unrelated
+  pre-existing collection — adds a correctly-shaped `"Auldwyn@en-US"`
+  entry, leaves the existing collection untouched, idempotent on a
+  second run, and degrades gracefully (skips, doesn't crash) when
+  `system/` doesn't exist at all.
+- Full pipeline, real network: ran `sync.sync_stories()` against the
+  live library and a simulated Kobo — real `.kepub.epub` files
+  downloaded *and* automatically tagged into the shelf as part of the
+  normal sync call, no separate step needed.
+
 **Not yet verified**: real Kindle hardware (the `documents/`+`system/`
 signature is Amazon's documented USB layout, but hasn't been checked
 against an actual device — a false-positive or false-negative here is
@@ -99,16 +136,55 @@ plausible enough to be worth a real-hardware check before relying on it)
 real Kindle. See the story library's README for what's verified on the
 AZW3-generation side.
 
+**Kindle collection tagging is unverified beyond the schema-level test
+above.** The content-hash formula in `shelves.py` (`sha1` of
+`"documents/Auldwyn/<filename>"`, `*`-prefixed) is the one most commonly
+documented by community sideloading tools, but Amazon doesn't publish
+it, and it hasn't been checked against a real device's actual behavior.
+If it's wrong, books just silently fail to attach to the "Auldwyn"
+collection — sync and the collections.json write both still succeed
+either way, nothing breaks.
+
+**2026-08-18, header banner + icons added** — confirmed by rendering the
+real `AuldwynSync` widget via Qt's offscreen platform (not a mockup):
+banner loads and displays at the top of the window; `QIcon(ICON_PATH)`
+loads non-null at its native 752×752. **Not independently confirmed**:
+what the window/taskbar icon or the `.exe`'s own file icon actually look
+like on a real desktop — the offscreen platform renders widget content,
+not window-manager chrome like title bars or Explorer thumbnails, so
+that needs an eyeball check on the machine that built the exe.
+
+**2026-08-18, per-story deselect fixed** — the story list's checkboxes
+looked interactive but weren't: `setItemWidget()`'s custom row widget
+covered the same area Qt draws its native checkbox decoration in, so
+clicks landed on the (non-interactive) row widget instead of ever
+reaching Qt's checkbox-toggle logic — confirmed via a simulated click at
+the checkbox's exact position: `checkState()` before and after were
+identical, `selected_stories()` still returned all 30 regardless. Fixed
+by building a real `QCheckBox` into each row instead of relying on the
+list item's own decoration, with selection state moved to a plain custom
+data role (using `Qt.CheckStateRole` even without the interactivity flag
+still triggered the same stale decoration paint, which then double-drew
+alongside the new working checkbox). Verified via a real simulated click
+directly on the checkbox widget: toggles the checkbox, updates
+`selected_stories()` (30 → 29 → 30), and a story left unchecked is
+confirmed absent from the returned list — plus a rendered screenshot
+showing one clean indicator per row (filled gold when checked, outlined
+when not), no leftover double-indicator.
+
 ## Packaging as a real .exe / app
 
 [PyInstaller](https://pyinstaller.org/) turns this into a single
-double-clickable file. Build **on the target OS** — a Windows .exe needs
-to be built on Windows, a macOS .app on macOS:
+double-clickable file, built from `auldwyn.spec` (single-file, windowed,
+bundles `assets/auldwyn-banner.png` — the header image — via its `datas`
+entry). Build **on the target OS** — a Windows .exe needs to be built on
+Windows, a macOS .app on macOS:
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconfirm --windowed --onefile --name "AuldwynStoryPicker" gui.py
+pyinstaller auldwyn.spec
 ```
 
-No `--add-data` needed anymore — there are no bundled assets left to
-package, everything comes from the network at runtime.
+`.github/workflows/build-exe.yml` does exactly this on `windows-latest`
+for every push, and publishes the result to a GitHub Release when a
+`v*` tag is pushed.
