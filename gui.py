@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import requests
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QThread, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,6 +30,67 @@ MUTED = "#8b7f6c"
 ACCENT = "#2f2820"
 
 
+class CatalogWorker(QThread):
+    """Fetches the story list and warms the local cover-image cache off
+    the GUI thread -- same reasoning as SyncWorker below. get_cached_cover()
+    does plain HTTP + disk IO, no Qt objects, so it's safe to run here;
+    by the time loaded fires and the GUI thread builds the QPixmaps in
+    _populate_list(), every cover is already on disk and that call is
+    just a cache hit rather than a network round-trip."""
+
+    log_message = Signal(str)
+    loaded = Signal(list)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            stories = fetch_catalog()
+        except requests.RequestException as e:
+            self.failed.emit(str(e))
+            return
+        self.log_message.emit(
+            f"Loaded {len(stories)} stor{'y' if len(stories) == 1 else 'ies'}."
+        )
+        for story in stories:
+            try:
+                get_cached_cover(story)
+            except requests.RequestException:
+                pass  # _story_row falls back to a blank cover, same as before
+        self.loaded.emit(stories)
+
+
+class SyncWorker(QThread):
+    """Runs sync_stories() off the GUI thread so downloading a handful of
+    ebooks over HTTP doesn't block Qt's event loop -- without this, the
+    whole window stops repainting/responding for as long as the sync
+    takes (looks frozen, but is really just the GUI thread stuck inside
+    requests.get()).
+
+    log_message is emitted instead of calling the GUI's log directly --
+    Qt widgets aren't safe to touch from a non-GUI thread, but a queued
+    signal connection back to the main thread is."""
+
+    log_message = Signal(str)
+    finished_ok = Signal(int)
+    failed = Signal(str)
+
+    def __init__(self, stories: list[Story], device_root: Path, device_kind: DeviceKind):
+        super().__init__()
+        self.stories = stories
+        self.device_root = device_root
+        self.device_kind = device_kind
+
+    def run(self):
+        try:
+            count = sync_stories(
+                self.stories, self.device_root, self.device_kind, self.log_message.emit
+            )
+        except Exception as e:  # pragma: no cover - surfaced to user in log
+            self.failed.emit(str(e))
+            return
+        self.finished_ok.emit(count)
+
+
 class AuldwynSync(QWidget):
     def __init__(self):
         super().__init__()
@@ -40,6 +101,8 @@ class AuldwynSync(QWidget):
         self.stories: list[Story] = []
         self.device_root: Path | None = None
         self.device_kind: DeviceKind | None = None
+        self._sync_thread: SyncWorker | None = None
+        self._catalog_thread: CatalogWorker | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
@@ -136,15 +199,24 @@ class AuldwynSync(QWidget):
 
     def reload_catalog(self):
         self._log(f"Fetching catalog from {API_URL}…")
-        try:
-            self.stories = fetch_catalog()
-        except requests.RequestException as e:
-            self.stories = []
-            self._log(f"✗ Could not reach the library: {e}")
-            self.list_widget.clear()
-            return
-        self._log(f"Loaded {len(self.stories)} stor{'y' if len(self.stories) == 1 else 'ies'}.")
+        self.refresh_btn.setEnabled(False)
+
+        self._catalog_thread = CatalogWorker()
+        self._catalog_thread.log_message.connect(self._log)
+        self._catalog_thread.loaded.connect(self._on_catalog_loaded)
+        self._catalog_thread.failed.connect(self._on_catalog_failed)
+        self._catalog_thread.start()
+
+    def _on_catalog_loaded(self, stories: list[Story]):
+        self.stories = stories
         self._populate_list()
+        self.refresh_btn.setEnabled(True)
+
+    def _on_catalog_failed(self, message: str):
+        self.stories = []
+        self._log(f"✗ Could not reach the library: {message}")
+        self.list_widget.clear()
+        self.refresh_btn.setEnabled(True)
 
     def _populate_list(self):
         self.list_widget.clear()
@@ -238,13 +310,28 @@ class AuldwynSync(QWidget):
         if not stories:
             self._log("Nothing selected.")
             return
+        # Detect eReader is disabled too while a sync is in flight --
+        # re-detecting mid-sync could swap device_root/device_kind out
+        # from under the running thread's own (already-captured) copies,
+        # which would leave the banner pointing somewhere the sync isn't
+        # actually writing to.
         self.sync_btn.setEnabled(False)
-        try:
-            sync_stories(stories, self.device_root, self.device_kind, self._log)
-        except Exception as e:  # pragma: no cover - surfaced to user in log
-            self._log(f"Error: {e}")
-        finally:
-            self.sync_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(False)
+
+        self._sync_thread = SyncWorker(stories, self.device_root, self.device_kind)
+        self._sync_thread.log_message.connect(self._log)
+        self._sync_thread.finished_ok.connect(self._on_sync_finished)
+        self._sync_thread.failed.connect(self._on_sync_failed)
+        self._sync_thread.start()
+
+    def _on_sync_finished(self, count: int):
+        self.sync_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
+
+    def _on_sync_failed(self, message: str):
+        self._log(f"Error: {message}")
+        self.sync_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
 
 
 def main():
