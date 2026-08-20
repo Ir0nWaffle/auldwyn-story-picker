@@ -3,9 +3,20 @@
 # Build locally with:
 #   pyinstaller auldwyn.spec
 #
-# On CI (see .github/workflows/build-exe.yml) this runs on windows-latest
-# to produce dist/Auldwyn Story Picker.exe -- a single-file, windowed
-# (no console) build.
+# On CI (see .github/workflows/build-app.yml) this runs on all three of
+# windows-latest, macos-latest, and ubuntu-latest -- PyInstaller only
+# ever cross-*targets* the OS it's actually running on, never other
+# OSes, so there's no way around a same-OS build for each. Produces:
+#   - Windows: dist/Auldwyn Story Picker.exe (single file)
+#   - macOS:   dist/Auldwyn Story Picker.app (a real double-clickable
+#     bundle, via the BUNDLE() step below -- EXE() alone would produce
+#     a bare Mach-O binary with no Info.plist/Dock icon/Finder metadata)
+#   - Linux:   dist/Auldwyn Story Picker (single file, no extension)
+#
+# This spec file is itself executed as Python by PyInstaller, so a plain
+# `import sys` + `sys.platform` check is enough to vary behavior by OS --
+# no separate spec file needed per platform.
+import sys
 
 block_cipher = None
 
@@ -54,6 +65,26 @@ exe = EXE(
     # The .exe's own icon -- what shows up in Explorer, the taskbar
     # (before launch), and a desktop shortcut. Hand-assembled,
     # mixed-source multi-resolution .ico (small frames from the flat "A"
-    # mark, large frames from a banner crop) -- see the README.
-    icon="assets/auldwyn-desktop.ico",
+    # mark, large frames from a banner crop) -- see the README. Windows
+    # only: PyInstaller's EXE() icon= wants an .ico specifically, and we
+    # don't have a macOS .icns counterpart yet (Linux's EXE() has no
+    # concept of an icon at all -- see the BUNDLE() note below for where
+    # macOS's icon eventually plugs in instead).
+    icon="assets/auldwyn-desktop.ico" if sys.platform == "win32" else None,
 )
+
+if sys.platform == "darwin":
+    # Wraps the single-file EXE from above in a real .app bundle -- the
+    # bare Mach-O executable EXE() already built still exists at
+    # dist/Auldwyn Story Picker, but the .app is what Finder can actually
+    # double-click, and what shows up correctly in the Dock.
+    #
+    # icon=None for now -- no .icns has been made yet (see README), so
+    # the bundle gets Finder's generic app icon until one exists;
+    # BUNDLE() tolerates that fine, it isn't a required field.
+    app = BUNDLE(
+        exe,
+        name="Auldwyn Story Picker.app",
+        icon=None,
+        bundle_identifier="com.auldwyn.storypicker",
+    )

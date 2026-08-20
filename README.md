@@ -198,19 +198,48 @@ USB mass-storage signature to detect the way Kobo/Kindle do — see
   platform doesn't drive native file dialogs, so that needs an eyeball
   check on a real desktop session.
 
-## Packaging as a real .exe / app
+## Running from source on macOS / Linux
+
+Nothing OS-specific here — `device.py`'s USB-mount detection already
+branches on `platform.system()` (`/Volumes` on macOS, `/media`+`/run/media`
+on Linux, drive letters on Windows), and both dependencies (`PySide6`,
+`requests`) ship native wheels for all three. `pip install -r
+requirements.txt && python3 gui.py` works the same everywhere.
+
+## Packaging as a real .exe / .app / binary
 
 [PyInstaller](https://pyinstaller.org/) turns this into a single
-double-clickable file, built from `auldwyn.spec` (single-file, windowed,
-bundles `assets/auldwyn-banner.png` — the header image — via its `datas`
-entry). Build **on the target OS** — a Windows .exe needs to be built on
-Windows, a macOS .app on macOS:
+double-clickable file, built from `auldwyn.spec` (bundles
+`assets/auldwyn-banner.png` — the header image — via its `datas` entry).
+PyInstaller only ever builds for the OS it's actually running on, never
+cross-compiles, so build **on the target OS**:
 
 ```bash
 pip install pyinstaller
 pyinstaller auldwyn.spec
 ```
 
-`.github/workflows/build-exe.yml` does exactly this on `windows-latest`
-for every push, and publishes the result to a GitHub Release when a
-`v*` tag is pushed.
+- Windows → `dist/Auldwyn Story Picker.exe`, a single file.
+- macOS → `dist/Auldwyn Story Picker.app`, a real bundle (the spec's
+  `BUNDLE()` step, macOS-only, wraps the underlying single-file `EXE()`
+  binary in one) — unsigned, so Gatekeeper blocks a plain double-click on
+  first launch; right-click → Open once to get past it. Has no custom
+  icon yet — no `.icns` counterpart to `assets/auldwyn-desktop.ico` has
+  been made, so it takes Finder's generic app icon.
+- Linux → `dist/Auldwyn Story Picker`, a single file with no extension
+  (`chmod +x` it if the executable bit didn't survive however it got to
+  you).
+
+`.github/workflows/build-app.yml` builds all three, one job per OS
+(`windows-latest` / `macos-latest` / `ubuntu-latest`) since there's no
+way to produce more than one platform's build from a single runner, on
+every push, and publishes all three to a GitHub Release when a `v*` tag
+is pushed.
+
+**Verified 2026-08-20**: `auldwyn.spec`'s modified onefile build actually
+built and ran on this project's Linux dev box — not just inspected, a
+real invocation of the produced binary (`QT_QPA_PLATFORM=offscreen`)
+came up and stayed running. **Not yet verified**: the macOS `BUNDLE()`
+path (this repo's dev environment is Linux, so `sys.platform ==
+"darwin"` never triggers locally) and the Windows build — both need
+either real hardware or a CI run to confirm rather than to just read.

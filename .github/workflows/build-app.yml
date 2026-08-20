@@ -1,0 +1,106 @@
+name: Build app
+
+# Builds a standalone app with PyInstaller, one job per OS -- PyInstaller
+# only ever builds for the OS it's actually running on (no cross-
+# compiling), so a Windows .exe needs windows-latest, a macOS .app needs
+# macos-latest, and a Linux binary needs ubuntu-latest, each in their own
+# job rather than one job somehow producing all three.
+#
+# - Push a tag like "v1.0.0" (or run this workflow manually and fill in a
+#   tag) to build AND publish a GitHub Release with all three attached --
+#   that Release page is what you'd share a link to.
+# - Any other push/PR just builds and uploads each as a workflow
+#   artifact, so you can sanity-check a build without cutting a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish a release for (e.g. v1.0.0)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            # PyInstaller's EXE() alone is already a single double-
+            # clickable file on Windows -- nothing further to bundle.
+            build_path: "dist/Auldwyn Story Picker.exe"
+            release_asset: "dist/Auldwyn Story Picker.exe"
+          - os: macos-latest
+            platform: macos
+            # auldwyn.spec's BUNDLE() step (macOS only) wraps EXE()'s
+            # output into a real double-clickable .app; zip it before
+            # upload since a Release asset has to be a single file, not
+            # a directory.
+            build_path: "dist/Auldwyn Story Picker.app"
+            release_asset: "dist/Auldwyn-Story-Picker-macos.zip"
+          - os: ubuntu-latest
+            platform: linux
+            # No bundle format to speak of on Linux -- EXE()'s single
+            # file *is* the deliverable, just with no file extension.
+            build_path: "dist/Auldwyn Story Picker"
+            release_asset: "dist/Auldwyn Story Picker"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # PySide6's bundled Qt links against these at runtime for the xcb
+      # (X11) platform plugin. Installing them here doesn't change what
+      # end users need -- any real Linux desktop already has them, as
+      # part of the same X11/Wayland stack every other GUI app depends
+      # on -- it just lets PyInstaller find and bundle them into the
+      # onefile build so it works out of the box even on a bare-bones
+      # system. Without this, the build still succeeds (PyInstaller only
+      # warns), but the resulting binary could fail with a "could not
+      # load the Qt platform plugin xcb" error on a machine that's
+      # missing them.
+      - name: Install Linux Qt platform-plugin libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-shape0 libxcb-util1 libxcb-xkb1 \
+            libxkbcommon-x11-0
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build
+        run: pyinstaller auldwyn.spec
+
+      - name: Zip macOS app bundle
+        if: matrix.platform == 'macos'
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/Auldwyn Story Picker.app" "${{ matrix.release_asset }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: auldwyn-story-picker-${{ matrix.platform }}
+          path: ${{ matrix.build_path }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: ${{ matrix.release_asset }}
