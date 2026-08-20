@@ -4,6 +4,14 @@ Small desktop app: browse the Auldwyn story catalog, pick which ones you
 want, plug in your Kobo or Kindle over USB, click Sync. No Calibre, no
 KOReader required on the device.
 
+No Kobo or Kindle? **Export EPUB…** downloads the plain `.epub` for
+whatever's checked into a folder you pick — no device detection, no
+USB required. That covers Apple Books (and anything else that isn't a
+Kobo/Kindle mounted as a USB drive): there's no device-side hook to
+auto-deliver into Books the way Sync does for a Kobo/Kindle, so the last
+step is manual — drag the exported files into Books on a Mac, or AirDrop
+them straight to an iPhone/iPad.
+
 **Thin client, no local generation.** The
 [Auldwyn Story Library](../auldwyn-story-library) already builds and
 hosts EPUB/KEPUB/AZW3 server-side — this app just lists what's there and
@@ -53,9 +61,11 @@ README, "AZW3 / Kindle support" — never in this app and never per-sync.
   `system/collections.json` for Kindle. Never fails the sync itself —
   any error here is logged and swallowed, since the books are already on
   the device by that point regardless.
-- `gui.py` — the PySide6 window tying it together: one **Detect eReader**
-  button, one **Sync to eReader** button, device kind shown in the status
-  banner
+- `export.py` — downloads the plain `.epub` for selected stories into a
+  user-chosen folder, no device involved. What **Export EPUB…** calls.
+- `gui.py` — the PySide6 window tying it together: **Detect eReader**,
+  **Export EPUB…**, and **Sync to eReader** buttons, device kind shown in
+  the status banner
 
 ## Running it
 
@@ -171,6 +181,22 @@ directly on the checkbox widget: toggles the checkbox, updates
 confirmed absent from the returned list — plus a rendered screenshot
 showing one clean indicator per row (filled gold when checked, outlined
 when not), no leftover double-indicator.
+
+**2026-08-20, Export EPUB… button added** (for Apple Books, which has no
+USB mass-storage signature to detect the way Kobo/Kindle do — see
+`device.py`'s docstring):
+- `export.export_stories()` — run for real against the live library (31
+  stories, not a fixture): downloaded all 31 into a temp folder, verified
+  every file is a valid zip container with the `PK` magic bytes and a
+  filename matching `Story.epub_filename`.
+- Full GUI, rendered for real via Qt's offscreen platform: **Export
+  EPUB…** sits next to **Detect eReader**, is enabled with zero eReader
+  detected (unlike **Sync to eReader**, which stays correctly disabled
+  until a device shows up) — confirmed via a rendered screenshot.
+- **Not yet verified**: the actual folder-picker dialog and the
+  post-export log tip pointing at Books/AirDrop — Qt's offscreen
+  platform doesn't drive native file dialogs, so that needs an eyeball
+  check on a real desktop session.
 
 ## Packaging as a real .exe / app
 
