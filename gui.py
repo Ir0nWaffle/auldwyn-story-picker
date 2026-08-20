@@ -17,11 +17,13 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QPlainTextEdit,
+    QFileDialog,
 )
 
 from catalog import API_URL, Story, fetch_catalog
 from cover_cache import get_cached_cover
 from device import DeviceKind, find_devices
+from export import export_stories
 from sync import sync_stories
 
 INK = "#171310"
@@ -112,6 +114,29 @@ class SyncWorker(QThread):
         self.finished_ok.emit(count)
 
 
+class ExportWorker(QThread):
+    """Same off-GUI-thread reasoning as SyncWorker, for export_stories()
+    instead of sync_stories() -- a folder full of downloads is just as
+    capable of blocking the event loop as a device sync is."""
+
+    log_message = Signal(str)
+    finished_ok = Signal(int)
+    failed = Signal(str)
+
+    def __init__(self, stories: list[Story], dest_dir: Path):
+        super().__init__()
+        self.stories = stories
+        self.dest_dir = dest_dir
+
+    def run(self):
+        try:
+            count = export_stories(self.stories, self.dest_dir, self.log_message.emit)
+        except Exception as e:  # pragma: no cover - surfaced to user in log
+            self.failed.emit(str(e))
+            return
+        self.finished_ok.emit(count)
+
+
 class AuldwynSync(QWidget):
     def __init__(self):
         super().__init__()
@@ -124,6 +149,7 @@ class AuldwynSync(QWidget):
         self.device_kind: DeviceKind | None = None
         self._sync_thread: SyncWorker | None = None
         self._catalog_thread: CatalogWorker | None = None
+        self._export_thread: ExportWorker | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
@@ -154,7 +180,10 @@ class AuldwynSync(QWidget):
         header.addWidget(refresh_catalog_btn)
         root.addLayout(header)
 
-        subtitle = QLabel("Pick which stories to send to your eReader, then sync.")
+        subtitle = QLabel(
+            "Pick which stories to send to your eReader, then sync — or export "
+            "as EPUB for Apple Books and everything else."
+        )
         subtitle.setStyleSheet(f"color: {MUTED}; font-size: 13px;")
         root.addWidget(subtitle)
 
@@ -189,11 +218,20 @@ class AuldwynSync(QWidget):
         # --- buttons ---
         btn_row = QHBoxLayout()
         self.refresh_btn = QPushButton("Detect eReader")
+        self.export_btn = QPushButton("Export EPUB…")
         self.sync_btn = QPushButton("Sync to eReader")
-        for b in (self.refresh_btn, self.sync_btn):
+        for b in (self.refresh_btn, self.export_btn, self.sync_btn):
             b.setCursor(Qt.PointingHandCursor)
             b.setMinimumHeight(38)
         self.refresh_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {ACCENT}; color: {CREAM}; "
+            f"border: 1px solid {GOLD}; border-radius: 6px; padding: 0 16px; }}"
+            f"QPushButton:hover {{ background-color: #3a3024; }}"
+        )
+        # Same secondary look as Detect eReader -- Export is an equally
+        # valid path, not a lesser one, it's just not the gold "primary
+        # action" button since it isn't the device-sync flow.
+        self.export_btn.setStyleSheet(
             f"QPushButton {{ background-color: {ACCENT}; color: {CREAM}; "
             f"border: 1px solid {GOLD}; border-radius: 6px; padding: 0 16px; }}"
             f"QPushButton:hover {{ background-color: #3a3024; }}"
@@ -205,8 +243,10 @@ class AuldwynSync(QWidget):
             f"QPushButton:disabled {{ background-color: #55503f; color: #221d16; }}"
         )
         self.refresh_btn.clicked.connect(self.detect_device)
+        self.export_btn.clicked.connect(self.do_export)
         self.sync_btn.clicked.connect(self.do_sync)
         btn_row.addWidget(self.refresh_btn)
+        btn_row.addWidget(self.export_btn)
         btn_row.addStretch()
         btn_row.addWidget(self.sync_btn)
         root.addLayout(btn_row)
@@ -371,13 +411,13 @@ class AuldwynSync(QWidget):
         if not stories:
             self._log("Nothing selected.")
             return
-        # Detect eReader is disabled too while a sync is in flight --
-        # re-detecting mid-sync could swap device_root/device_kind out
+        # Detect eReader and Export are disabled too while a sync is in
+        # flight -- re-detecting mid-sync could swap device_root/kind out
         # from under the running thread's own (already-captured) copies,
         # which would leave the banner pointing somewhere the sync isn't
-        # actually writing to.
-        self.sync_btn.setEnabled(False)
-        self.refresh_btn.setEnabled(False)
+        # actually writing to; Export just shouldn't race a second
+        # download pass against the same story list at the same time.
+        self._set_buttons_busy(True)
 
         self._sync_thread = SyncWorker(stories, self.device_root, self.device_kind)
         self._sync_thread.log_message.connect(self._log)
@@ -386,13 +426,51 @@ class AuldwynSync(QWidget):
         self._sync_thread.start()
 
     def _on_sync_finished(self, count: int):
-        self.sync_btn.setEnabled(True)
-        self.refresh_btn.setEnabled(True)
+        self._set_buttons_busy(False)
 
     def _on_sync_failed(self, message: str):
         self._log(f"Error: {message}")
-        self.sync_btn.setEnabled(True)
-        self.refresh_btn.setEnabled(True)
+        self._set_buttons_busy(False)
+
+    def do_export(self):
+        stories = self.selected_stories()
+        if not stories:
+            self._log("Nothing selected.")
+            return
+        # No device required -- this writes plain .epub files to any
+        # folder the user picks, for Apple Books (or anything else that
+        # isn't a Kobo/Kindle mounted over USB) to pick up manually.
+        dest = QFileDialog.getExistingDirectory(
+            self, "Choose a folder to export EPUBs to", str(Path.home())
+        )
+        if not dest:
+            return  # user cancelled the picker
+
+        self._set_buttons_busy(True)
+
+        self._export_thread = ExportWorker(stories, Path(dest))
+        self._export_thread.log_message.connect(self._log)
+        self._export_thread.finished_ok.connect(self._on_export_finished)
+        self._export_thread.failed.connect(self._on_export_failed)
+        self._export_thread.start()
+
+    def _on_export_finished(self, count: int):
+        if count:
+            self._log(
+                "Drag those .epub files into the Books app on a Mac, or "
+                "AirDrop them straight to an iPhone/iPad."
+            )
+        self._set_buttons_busy(False)
+
+    def _on_export_failed(self, message: str):
+        self._log(f"Error: {message}")
+        self._set_buttons_busy(False)
+
+    def _set_buttons_busy(self, busy: bool):
+        self.refresh_btn.setEnabled(not busy)
+        self.export_btn.setEnabled(not busy)
+        # Sync additionally needs a detected device even once free again.
+        self.sync_btn.setEnabled(not busy and self.device_root is not None)
 
 
 def main():
